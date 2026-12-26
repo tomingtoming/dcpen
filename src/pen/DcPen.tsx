@@ -1,8 +1,7 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import type { MutableRefObject, ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { MutableRefObject } from 'react'
 import { createPortal, useFrame, useThree } from '@react-three/fiber'
-import { Line, Text } from '@react-three/drei'
-import { CatmullRomCurve3, Color, Euler, Group, Matrix4, Mesh, Quaternion, Vector3 } from 'three'
+import { Euler, Group, Matrix4, Mesh, Quaternion, Vector3 } from 'three'
 import {
   Interactable,
   useInstanceEvent,
@@ -11,19 +10,34 @@ import {
 } from '@xrift/world-components'
 import { XRGrabProvider, useGrabbable } from 'xrift-grab'
 import type { Hand } from 'xrift-grab'
+import { InkRenderer } from './inkRenderer'
 import { desktopHandApprox, handToWorld, handWorldQuaternion } from './math'
+import {
+  boxPart,
+  buildLabels,
+  eraserParts,
+  hitMaterial,
+  mergeParts,
+  pencilParts,
+  placeParts,
+  rackMaterial,
+  toolGeometry,
+} from './rackModel'
+import type { Label, Part } from './rackModel'
+import { PAGE_COUNT, SnapshotPager } from './snapshot'
+import type { SnapshotPage } from './snapshot'
 import { StrokeStore } from './store'
+import type { InkStroke } from './store'
 import {
   DESKTOP_DRAW_DISTANCE,
   MAX_POINTS_PER_STROKE,
   MIN_SEGMENT,
   PEN_COLORS,
   RAINBOW,
-  SEG_BATCH_POINTS,
-  SMOOTH_DIV,
+  SEG_INTERVAL_MS,
   roundMm,
 } from './types'
-import type { EndEvent, SegEvent, Stroke, UndoEvent } from './types'
+import type { ClearEvent, CutEvent, EndEvent, RemoveEvent, SegEvent, Stroke } from './types'
 
 /**
  * ペンラック — QvPen準拠の空間らくがきペン（アイテム版）。
@@ -74,14 +88,6 @@ const ERASE_RADIUS = 0.07
 const PARTIAL_ERASE_RADIUS = 0.04
 /** トリガー/クリックのダブルクリック判定（QvPen: clickTimeInterval = 0.2s） */
 const DOUBLE_CLICK_MS = 200
-/**
- * 遅参者向け全量スナップショット書き込みの間引き窓。
- * setPersistedは差分でなく毎回フル値（全ストローク）を全員へ送るため、確定のたびに
- * 送ると盤面が育つほど全参加者が重くなる。現参加者への伝搬は seg/end/undo/clear
- * イベントが担っているので、スナップショットは遅らせてよい
- */
-const PERSIST_DEBOUNCE_MS = 3000
-
 /** dev環境の自動テスト用フック。本番では渡されない */
 export interface DcPenDebugApi {
   undo: () => void
@@ -130,103 +136,44 @@ function normHolder(v: unknown): HolderInfo | null {
   return null
 }
 
-/** フラット配列→drei Line用タプル列。未着バッチの穴はスキップ */
-function toTuples(pts: number[]): [number, number, number][] {
-  const out: [number, number, number][] = []
-  for (let i = 0; i + 2 < pts.length; i += 3) {
-    const x = pts[i]
-    const y = pts[i + 1]
-    const z = pts[i + 2]
-    if (x === undefined || y === undefined || z === undefined) continue
-    if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(z)) continue
-    out.push([x, y, z])
-  }
-  return out
+/**
+ * カスタムイベントの送受信。本番ホストは送った値を `{ payload, senderId, timestamp }` に包んで届け、
+ * 送った本人には返さない（だから送る側は必ず自分の手元にも適用する）。
+ * 包まずに届ける古い開発環境でも動くように、包みがあるときだけ開ける
+ */
+function usePenEvent<T>(name: string, onReceive: (data: T) => void): (data: T) => void {
+  return useInstanceEvent<T>(name, (event: unknown) => {
+    const e = event as { payload?: T; senderId?: unknown } | null
+    if (!e || typeof e !== 'object') return
+    onReceive('payload' in e && 'senderId' in e ? (e.payload as T) : (e as T))
+  })
 }
 
-const _rainbowC = new Color()
-/**
- * 虹の色相の進み（描画頂点1つあたり）。旧実装は15mm間隔の点ごとに0.02＝約1.33周/m。
- * 補間後の頂点間隔は MIN_SEGMENT/SMOOTH_DIV なので、同じ「周/m」になるよう換算する
- */
-const RAINBOW_HUE_STEP = 0.02 * (MIN_SEGMENT / 0.015 / SMOOTH_DIV)
-/**
- * 虹ペンの線: 点列に沿って色相が巡る頂点色。
- * indexOffsetは部分消しで分割されたストロークが「切られる前の続き」の色相から
- * 始まるための位相合わせ（元のストロークの hueOffset を SMOOTH_DIV 換算した値）
- */
-function rainbowVertexColors(n: number, indexOffset: number): [number, number, number][] {
-  const out: [number, number, number][] = []
-  for (let i = 0; i < n; i++) {
-    _rainbowC.setHSL(((i + indexOffset) * RAINBOW_HUE_STEP) % 1, 1, 0.6)
-    out.push([_rainbowC.r, _rainbowC.g, _rainbowC.b])
-  }
-  return out
-}
-
-/** 虹の頂点色キャッシュ。毎レンダーで新配列を渡すとdrei Lineがジオメトリを作り直してしまうため */
-const rainbowColorsCache = new Map<string, { n: number; off: number; colors: [number, number, number][] }>()
-function rainbowColorsCached(key: string, n: number, off: number): [number, number, number][] {
-  const hit = rainbowColorsCache.get(key)
-  if (hit && hit.n === n && hit.off === off) return hit.colors
-  const colors = rainbowVertexColors(n, off)
-  rainbowColorsCache.set(key, { n, off, colors })
-  return colors
-}
-
-/**
- * 描画専用の平滑化＝同期点列(MIN_SEGMENT間隔)をCatmull-Romで通過補間して細分する。
- * 同期・保存・消しゴム判定はすべて元の点列のまま＝見た目だけ滑らか（帯域ゼロ増）。
- * centripetal型は不等間隔の手書き点でループ/オーバーシュートを起こさない定番。
- * キャッシュは点数が変わったときだけ再計算（描画中ストロークは伸びるたび、完了線は1回きり）
- */
-const _smoothCache = new Map<string, { n: number; pts: [number, number, number][] }>()
-function smoothPoints(key: string, raw: [number, number, number][]): [number, number, number][] {
-  if (raw.length < 3) return raw
-  const hit = _smoothCache.get(key)
-  if (hit && hit.n === raw.length) return hit.pts
-  const curve = new CatmullRomCurve3(
-    raw.map((p) => new Vector3(p[0], p[1], p[2])),
-    false,
-    'centripetal',
-  )
-  const pts = curve
-    .getPoints((raw.length - 1) * SMOOTH_DIV)
-    .map((v) => [v.x, v.y, v.z] as [number, number, number])
-  _smoothCache.set(key, { n: raw.length, pts })
-  return pts
-}
-/** 消えたストロークのキャッシュを間引く（合計線数の2倍を超えたら現存分だけ残す） */
-function pruneStrokeCaches(liveKeys: Set<string>) {
-  if (_smoothCache.size > liveKeys.size * 2 + 16) {
-    for (const k of _smoothCache.keys()) if (!liveKeys.has(k)) _smoothCache.delete(k)
-  }
-  if (rainbowColorsCache.size > liveKeys.size * 2 + 16) {
-    for (const k of rainbowColorsCache.keys()) if (!liveKeys.has(k)) rainbowColorsCache.delete(k)
-  }
-}
-
-/**
- * ストローク1本の描画。storeはptsをin-place変異させるため、伸びはcount（点数）で
- * 検知する。memoにより無関係な再レンダー（他人のseg受信ごとのbump等）では
- * toTuples・スプライン再計算・ジオメトリ再構築を一切走らせない
- */
-const StrokeLine = memo(
-  ({ cacheKey, stroke }: { cacheKey: string; stroke: Stroke; count: number }) => {
-    const raw = toTuples(stroke.pts)
-    if (raw.length < 2) return null
-    const pts = smoothPoints(cacheKey, raw)
-    if (stroke.color === RAINBOW) {
-      return (
-        <Line
-          points={pts}
-          vertexColors={rainbowColorsCached(cacheKey, pts.length, (stroke.hueOffset ?? 0) * SMOOTH_DIV)}
-          color="#ffffff"
-          lineWidth={4}
-        />
-      )
-    }
-    return <Line points={pts} color={stroke.color} lineWidth={4} />
+/** スナップショット1ページ分の購読。描画を持たないので、届いても他は再描画されない */
+const PageSync = memo(
+  ({
+    syncId,
+    index,
+    pager,
+    writers,
+  }: {
+    syncId: string
+    index: number
+    pager: SnapshotPager
+    writers: MutableRefObject<((v: SnapshotPage) => void)[]>
+  }) => {
+    const [value, setValue] = useInstanceState<SnapshotPage | null>(`${syncId}:page:${index}`, null)
+    const written = useRef<SnapshotPage | null>(null)
+    useEffect(() => {
+      writers.current[index] = (v) => {
+        written.current = v
+        setValue(v)
+      }
+    }, [index, setValue, writers])
+    useEffect(() => {
+      if (value !== null && value !== written.current) pager.receive(index, value)
+    }, [value, index, pager])
+    return null
   },
 )
 
@@ -235,6 +182,7 @@ interface ActiveStroke {
   color: string
   count: number
   sent: number
+  sentAt: number
   hueOffset: number
 }
 
@@ -257,78 +205,146 @@ const _camPos = new Vector3()
 const _penPos = new Vector3()
 const _viewOffset = new Vector3()
 const _lookM = new Matrix4()
-const _erasePt = new Vector3()
 /** ラックに吊られた鉛筆の姿勢（ペン先下向き） */
 const HANG_Q = new Quaternion().setFromEuler(new Euler(-Math.PI / 2, 0, 0))
 
 const PEN_COUNT = PEN_COLORS.length
 const SLOT_COUNT = PEN_COUNT + ERASER_COLORS.length
 
+// ---- レイアウト（QvPenのラック風・机なし空中固定） ----
+const penX = (i: number) => (i - (PEN_COUNT - 1) / 2) * 0.17
+const eraserX = (i: number) => penX(PEN_COUNT - 1) + 0.32 + i * 0.13
+const PANEL_X = penX(0) - 0.35
+
+interface SlotDef {
+  kind: 'pen' | 'eraser'
+  color: string
+  colorName: string
+  /** ラックローカルの定位置（ペンはペン先の位置） */
+  offset: [number, number, number]
+}
+const SLOTS: readonly SlotDef[] = [
+  ...PEN_COLORS.map(
+    (color, i): SlotDef => ({ kind: 'pen', color, colorName: COLOR_NAMES[i] ?? color, offset: [penX(i), 1.05, 0] }),
+  ),
+  ...ERASER_COLORS.map(
+    (color, i): SlotDef => ({ kind: 'eraser', color, colorName: '消しゴム', offset: [eraserX(i), 1.15, 0] }),
+  ),
+]
+
+type Vec3 = [number, number, number]
+interface ButtonDef {
+  key: string
+  label: string
+  fontSize: number
+  position: Vec3
+  size: Vec3
+  color: string
+  interactionText: string
+  action: { type: 'undo' | 'clearAll' | 'resetAll' } | { type: 'respawn' | 'clearColor'; pen: number }
+}
+const PANEL_SIZE: Vec3 = [0.12, 0.08, 0.03]
+const PEN_BUTTON_SIZE: Vec3 = [0.09, 0.07, 0.02]
+/** ペンごとのRespawn（上）とClear（下）＋左パネル＝QvPenのラックUI */
+const BUTTONS: readonly ButtonDef[] = [
+  ...PEN_COLORS.flatMap((_, i): ButtonDef[] => [
+    {
+      key: `respawn-${i}`,
+      label: 'Respawn',
+      fontSize: 0.015,
+      position: [penX(i), 1.62, 0],
+      size: PEN_BUTTON_SIZE,
+      color: '#37474f',
+      interactionText: `${COLOR_NAMES[i]}のペンを片づける`,
+      action: { type: 'respawn', pen: i },
+    },
+    {
+      key: `clearcolor-${i}`,
+      label: 'Clear',
+      fontSize: 0.017,
+      position: [penX(i), 0.62, 0],
+      size: PEN_BUTTON_SIZE,
+      color: '#4a3b57',
+      interactionText: `${COLOR_NAMES[i]}の線をぜんぶ消す`,
+      action: { type: 'clearColor', pen: i },
+    },
+  ]),
+  {
+    key: 'undo',
+    label: 'Undo',
+    fontSize: 0.022,
+    position: [PANEL_X, 1.45, 0],
+    size: PANEL_SIZE,
+    color: '#8a6d00',
+    interactionText: '1本戻す（自分の線）',
+    action: { type: 'undo' },
+  },
+  {
+    key: 'clear',
+    label: 'Clear All',
+    fontSize: 0.019,
+    position: [PANEL_X, 1.2, 0],
+    size: PANEL_SIZE,
+    color: '#8a0015',
+    interactionText: '線をぜんぶ消す',
+    action: { type: 'clearAll' },
+  },
+  {
+    key: 'reset',
+    label: 'All Reset',
+    fontSize: 0.019,
+    position: [PANEL_X, 0.95, 0],
+    size: PANEL_SIZE,
+    color: '#1d4f9e',
+    interactionText: 'ペンと消しゴムをぜんぶ片づける',
+    action: { type: 'resetAll' },
+  },
+]
+
 export const DcPen = ({ position = [0, 0, 0], rotationY = 0, syncId = 'dcpen', debugApi }: DcPenProps) => {
   const SYNC_ID = syncId
   const scene = useThree((s) => s.scene)
   const gl = useThree((s) => s.gl)
+  const { localUser, remoteUsers } = useUsers()
 
-  // ---- 共有ストローク状態 ----
-  const storeRef = useRef<StrokeStore | null>(null)
-  if (!storeRef.current) storeRef.current = new StrokeStore()
-  const store = storeRef.current
-  const [, setTick] = useState(0)
-  const bump = useCallback(() => setTick((n) => n + 1), [])
+  // ---- 共有ストローク状態（Reactの状態にはしない＝線が届くたびの再レンダーを起こさない） ----
+  const pageWriters = useRef<((v: SnapshotPage) => void)[]>([])
+  const [{ store, pager, ink }] = useState(() => {
+    const store = new StrokeStore()
+    const pager = new SnapshotPager(store, (i, v) => pageWriters.current[i]?.(v))
+    return { store, pager, ink: new InkRenderer(store) }
+  })
 
-  const [persisted, setPersisted] = useInstanceState<Stroke[]>(`${SYNC_ID}:strokes`, [])
+  // スナップショットを書くのは1人でよい。IDの並びで順位を決め、上の人が書かなければ次が引き継ぐ
+  const localId = localUser?.id
+  pager.rank = localId === undefined ? 0 : remoteUsers.filter((u) => u.id < localId).length
   useEffect(() => {
-    if (Array.isArray(persisted) && persisted.length > 0) {
-      store.merge(persisted)
-      bump()
-    }
-  }, [persisted, store, bump])
+    const timer = setInterval(() => pager.tick(), 1000)
+    return () => clearInterval(timer)
+  }, [pager])
 
-  const emitSeg = useInstanceEvent<SegEvent>(`${SYNC_ID}:seg`, (d) => {
+  useEffect(() => {
+    for (const s of store.all()) store.touched.add(s.sid)
+    return () => ink.dispose()
+  }, [store, ink])
+  useFrame(({ size }) => ink.sync(size.width, size.height))
+
+  const emitSeg = usePenEvent<SegEvent>(`${SYNC_ID}:seg`, (d) => {
     store.applySegment(d.sid, d.color, d.off, d.pts, d.hueOffset)
-    bump()
   })
-  const emitEnd = useInstanceEvent<EndEvent>(`${SYNC_ID}:end`, (d) => {
-    store.markFinished(d.sid)
-    bump()
+  const emitEnd = usePenEvent<EndEvent>(`${SYNC_ID}:end`, (d) => store.markFinished(d.sid, d.n))
+  const emitRemove = usePenEvent<RemoveEvent>(`${SYNC_ID}:undo`, (d) => {
+    for (const sid of d.sids ?? []) store.remove(sid)
   })
-  const emitUndo = useInstanceEvent<UndoEvent>(`${SYNC_ID}:undo`, (d) => {
-    store.remove(d.sid)
-    bump()
+  const emitCut = usePenEvent<CutEvent>(`${SYNC_ID}:cut`, (d) => {
+    if (Array.isArray(d.cuts)) store.cut(d.sid, d.cuts)
   })
-  const emitClear = useInstanceEvent<Record<string, never>>(`${SYNC_ID}:clear`, () => {
-    store.clear()
-    bump()
-  })
+  const emitClear = usePenEvent<ClearEvent>(`${SYNC_ID}:clear`, (d) => pager.clear(d.e))
 
-  /**
-   * 遅参者向け全量スナップショット。予約式（trailing throttle）＝窓内の連続変更
-   * （描き終わり連発・消しゴム掃きの毎フレームヒット等）を1回の書き込みにまとめる
-   */
-  const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const persistNow = useCallback(() => {
-    if (persistTimer.current !== null) {
-      clearTimeout(persistTimer.current)
-      persistTimer.current = null
-    }
-    setPersisted(store.finishedStrokes())
-  }, [setPersisted, store])
-  const persistFinished = useCallback(() => {
-    if (persistTimer.current !== null) return
-    persistTimer.current = setTimeout(() => {
-      persistTimer.current = null
-      setPersisted(store.finishedStrokes())
-    }, PERSIST_DEBOUNCE_MS)
-  }, [setPersisted, store])
-  useEffect(
-    () => () => {
-      if (persistTimer.current !== null) clearTimeout(persistTimer.current)
-    },
-    [],
-  )
-  // 書き込み予約が保留のまま誰かが入室したら即時flush（遅参者に窓の分の線を取りこぼさせない）
-  useInstanceEvent<unknown>('user-joined', () => {
-    if (persistTimer.current !== null) persistNow()
+  // 描いている途中で抜けた人の線は、今ある分で確定する
+  useInstanceEvent<unknown>('user-left', (d) => {
+    const gone = extractUserId(d)
+    if (gone !== null) store.finishAbandoned(gone)
   })
 
   // ---- 自分の線のundoスタック（どの色のペンで描いたかは問わない） ----
@@ -336,61 +352,44 @@ export const DcPen = ({ position = [0, 0, 0], rotationY = 0, syncId = 'dcpen', d
   const pushUndoSid = useCallback((sid: string) => {
     undoStack.current.push(sid)
   }, [])
+  const removeStrokes = useCallback(
+    (sids: string[]) => {
+      if (sids.length === 0) return
+      for (const sid of sids) store.remove(sid)
+      emitRemove({ sids })
+    },
+    [store, emitRemove],
+  )
   const doUndo = useCallback(() => {
-    const sid = undoStack.current.pop()
-    if (!sid) return
-    store.remove(sid)
-    emitUndo({ sid })
-    persistFinished()
-    bump()
-  }, [store, emitUndo, persistFinished, bump])
+    // 消しゴムなどで既に無い線は飛ばす
+    let sid = undoStack.current.pop()
+    while (sid !== undefined && !store.get(sid)) sid = undoStack.current.pop()
+    if (sid !== undefined) removeStrokes([sid])
+  }, [store, removeStrokes])
 
   const clearAll = useCallback(() => {
-    store.clear()
-    emitClear({})
-    persistNow()
+    const e = pager.epoch + 1
+    pager.clear(e)
+    emitClear({ e })
+    pager.flush()
     undoStack.current = []
-    bump()
-  }, [store, emitClear, persistNow, bump])
-
-  /** 消しゴム/色別Clearが線を消すときの共通処理（自他問わず） */
-  const eraseStroke = useCallback(
-    (sid: string) => {
-      store.remove(sid)
-      emitUndo({ sid })
-      persistFinished()
-      bump()
-    },
-    [store, emitUndo, persistFinished, bump],
-  )
+  }, [pager, emitClear])
 
   /** QvPenのペン別Clear相当: その色で描かれた線をぜんぶ消す */
   const clearColor = useCallback(
-    (c: string) => {
-      for (const s of store.all()) {
-        if (s.color === c) {
-          store.remove(s.sid)
-          emitUndo({ sid: s.sid })
-        }
-      }
-      persistFinished()
-      bump()
-    },
-    [store, emitUndo, persistFinished, bump],
+    (c: string) => removeStrokes(store.all().filter((s) => s.color === c).map((s) => s.sid)),
+    [store, removeStrokes],
   )
 
   useEffect(() => {
     debugApi?.({
       undo: doUndo,
       clear: clearAll,
-      strokeCount: () => store.all().length,
+      strokeCount: () => store.size,
       strokeColors: () => store.all().map((s) => s.color),
-      inject: (strokes) => {
-        store.merge(strokes)
-        bump()
-      },
+      inject: (strokes) => store.merge(strokes),
     })
-  }, [debugApi, doUndo, clearAll, store, bump])
+  }, [debugApi, doUndo, clearAll, store])
 
   // ---- 入力（手ごとに1系統。どのスロットが反応するかは各スロットが判断） ----
   // 注意: キーボードは使えない（プレイヤー移動系がwindowのkeydown/keyupを独占）
@@ -475,186 +474,175 @@ export const DcPen = ({ position = [0, 0, 0], rotationY = 0, syncId = 'dcpen', d
     for (const fn of putAwayFns.current) fn?.()
   }, [])
 
-  // ---- レイアウト（QvPenのラック風・机なし空中固定） ----
-  const strokes = store.all()
-  pruneStrokeCaches(new Set(strokes.map((s) => `${SYNC_ID}|${s.sid}`)))
-  const penX = (i: number) => (i - (PEN_COUNT - 1) / 2) * 0.17
-  const eraserX = (i: number) => penX(PEN_COUNT - 1) + 0.32 + i * 0.13
+  const onButton = useCallback(
+    (action: ButtonDef['action']) => {
+      if (action.type === 'respawn') putAwayFns.current[action.pen]?.()
+      else if (action.type === 'clearColor') clearColor(PEN_COLORS[action.pen])
+      else if (action.type === 'undo') doUndo()
+      else if (action.type === 'clearAll') clearAll()
+      else putAwayAll()
+    },
+    [doUndo, clearAll, putAwayAll, clearColor],
+  )
+
+  // ---- ラックに掛かっているペン・消しゴム（ビットごとに1スロット） ----
+  const [onRackMask, setOnRackMask] = useState((1 << SLOT_COUNT) - 1)
+  const setOnRack = useCallback((index: number, on: boolean) => {
+    setOnRackMask((m) => (on ? m | (1 << index) : m & ~(1 << index)))
+  }, [])
 
   return (
     <group position={position} rotation={[0, rotationY, 0]}>
       <XRGrabProvider grabRadius={GRAB_RADIUS}>
-        {/* 手元灯（暗いワールドでも見つけられるように） */}
-        <pointLight position={[0, 1.9, 0.3]} intensity={1.6} distance={5} color="#ffd49a" />
-
-        {/* 色別ペン（吊り下げ・ペン先下向き） */}
-        {PEN_COLORS.map((c, i) => (
+        <RackModel onRackMask={onRackMask} />
+        {SLOTS.map((slot, i) => (
           <PenSlot
-            key={c}
+            key={slot.color}
             index={i}
-            kind="pen"
-            color={c}
-            colorName={COLOR_NAMES[i] ?? c}
-            slotOffset={[penX(i), 1.05, 0]}
+            slot={slot}
             syncId={SYNC_ID}
             store={store}
             emitSeg={emitSeg}
             emitEnd={emitEnd}
-            persistFinished={persistFinished}
-            bump={bump}
+            emitCut={emitCut}
+            removeStrokes={removeStrokes}
             drawInput={drawInput}
             anyHeldByHand={anyHeldByHand}
             pushUndoSid={pushUndoSid}
             eraserMode={eraserMode}
-            eraseStroke={eraseStroke}
             putAwayFns={putAwayFns}
+            setOnRack={setOnRack}
           />
         ))}
-
-        {/* 消しゴム（QvPen準拠: 掴んでトリガーで線に触れて消す＝線1本単位） */}
-        {ERASER_COLORS.map((c, i) => (
-          <PenSlot
-            key={c}
-            index={PEN_COUNT + i}
-            kind="eraser"
-            color={c}
-            colorName="消しゴム"
-            slotOffset={[eraserX(i), 1.15, 0]}
-            syncId={SYNC_ID}
-            store={store}
-            emitSeg={emitSeg}
-            emitEnd={emitEnd}
-            persistFinished={persistFinished}
-            bump={bump}
-            drawInput={drawInput}
-            anyHeldByHand={anyHeldByHand}
-            pushUndoSid={pushUndoSid}
-            eraserMode={eraserMode}
-            eraseStroke={eraseStroke}
-            putAwayFns={putAwayFns}
-          />
-        ))}
-
-        {/* ペンごとのRespawn（上）とClear（下）＝QvPenのラックUI */}
-        {PEN_COLORS.map((c, i) => (
-          <group key={`ui-${c}`}>
-            <LabeledButton
-              id={`${SYNC_ID}-respawn-${i}`}
-              position={[penX(i), 1.62, 0]}
-              size={[0.09, 0.07, 0.02]}
-              color="#37474f"
-              label="Respawn"
-              fontSize={0.015}
-              interactionText={`${COLOR_NAMES[i]}のペンを片づける`}
-              onInteract={() => putAwayFns.current[i]?.()}
-            >
-              {/* 色バー（どのペンのボタンかを示す・QvPenの色帯） */}
-              <mesh position={[0, -0.05, 0]}>
-                <boxGeometry args={[0.1, 0.016, 0.02]} />
-                <meshStandardMaterial
-                  color={c === RAINBOW ? '#ffffff' : c}
-                  emissive={c === RAINBOW ? '#ffffff' : c}
-                  emissiveIntensity={0.5}
-                />
-              </mesh>
-            </LabeledButton>
-            <LabeledButton
-              id={`${SYNC_ID}-clearcolor-${i}`}
-              position={[penX(i), 0.62, 0]}
-              size={[0.09, 0.07, 0.02]}
-              color="#4a3b57"
-              label="Clear"
-              fontSize={0.017}
-              interactionText={`${COLOR_NAMES[i]}の線をぜんぶ消す`}
-              onInteract={() => clearColor(c)}
-            />
-          </group>
-        ))}
-
-        {/* 左パネル（QvPenの管理UI相当・ラベル常時表示） */}
-        <LabeledButton
-          id={`${SYNC_ID}-undo`}
-          position={[penX(0) - 0.35, 1.45, 0]}
-          color="#8a6d00"
-          label="Undo"
-          interactionText="1本戻す（自分の線）"
-          onInteract={doUndo}
-        />
-        <LabeledButton
-          id={`${SYNC_ID}-clear`}
-          position={[penX(0) - 0.35, 1.2, 0]}
-          color="#8a0015"
-          label="Clear All"
-          fontSize={0.019}
-          interactionText="線をぜんぶ消す"
-          onInteract={clearAll}
-        />
-        <LabeledButton
-          id={`${SYNC_ID}-reset`}
-          position={[penX(0) - 0.35, 0.95, 0]}
-          color="#1d4f9e"
-          label="All Reset"
-          fontSize={0.019}
-          interactionText="ペンと消しゴムをぜんぶ片づける"
-          onInteract={putAwayAll}
-        />
+        <RackButtons syncId={SYNC_ID} onButton={onButton} />
       </XRGrabProvider>
 
-      {/* ストロークはワールド座標なのでシーン直下に描く（描画時のみスプライン細分） */}
-      {createPortal(
-        <group>
-          {strokes.map((s) => (
-            <StrokeLine key={s.sid} cacheKey={`${SYNC_ID}|${s.sid}`} stroke={s} count={s.pts.length} />
-          ))}
-        </group>,
-        scene,
-      )}
+      {Array.from({ length: PAGE_COUNT }, (_, i) => (
+        <PageSync key={i} syncId={SYNC_ID} index={i} pager={pager} writers={pageWriters} />
+      ))}
+
+      {/* ストロークはワールド座標なのでシーン直下に描く */}
+      {createPortal(<primitive object={ink.group} dispose={null} />, scene)}
     </group>
   )
 }
 
+/** ラックの見た目。ボタン・掛かっている道具・文字の3回の描画で済ませる */
+const RackModel = memo(({ onRackMask }: { onRackMask: number }) => {
+  const panel = useMemo(() => {
+    const parts: Part[] = BUTTONS.map((b) => boxPart(b.size, b.position, b.color, 0.35))
+    // 色バー（どのペンのボタンかを示す・QvPenの色帯）
+    PEN_COLORS.forEach((c, i) =>
+      parts.push(boxPart([0.1, 0.016, 0.02], [penX(i), 1.57, 0], c === RAINBOW ? '#ffffff' : c, 0.5)),
+    )
+    return mergeParts(parts)
+  }, [])
+  const tools = useMemo(() => {
+    const parts: Part[] = []
+    SLOTS.forEach((s, i) => {
+      if (!(onRackMask & (1 << i))) return
+      const at = new Matrix4().setPosition(...s.offset)
+      if (s.kind === 'pen') at.multiply(new Matrix4().makeRotationFromQuaternion(HANG_Q))
+      parts.push(...placeParts(s.kind === 'pen' ? pencilParts(s.color) : eraserParts(s.color), at))
+    })
+    return mergeParts(parts)
+  }, [onRackMask])
+  const labels = useMemo(
+    () =>
+      buildLabels(
+        BUTTONS.map(
+          (b): Label => ({
+            text: b.label,
+            fontSize: b.fontSize,
+            position: [b.position[0], b.position[1], b.position[2] + b.size[2] / 2 + 0.002],
+          }),
+        ),
+      ),
+    [],
+  )
+  useEffect(() => () => panel.dispose(), [panel])
+  useEffect(() => () => tools.dispose(), [tools])
+  useEffect(
+    () => () => {
+      labels.geometry.dispose()
+      labels.material.map?.dispose()
+      labels.material.dispose()
+    },
+    [labels],
+  )
+  return (
+    <>
+      <mesh geometry={panel} material={rackMaterial} castShadow />
+      <mesh geometry={tools} material={rackMaterial} />
+      <mesh geometry={labels.geometry} material={labels.material} />
+    </>
+  )
+})
+
+/** ボタンの当たり判定（見た目は RackModel 側） */
+const RackButtons = memo(
+  ({ syncId, onButton }: { syncId: string; onButton: (action: ButtonDef['action']) => void }) => (
+    <>
+      {BUTTONS.map((b) => (
+        <Interactable
+          key={b.key}
+          id={`${syncId}-${b.key}`}
+          onInteract={() => onButton(b.action)}
+          interactionText={b.interactionText}
+        >
+          <mesh position={b.position} material={hitMaterial}>
+            <boxGeometry args={b.size} />
+          </mesh>
+        </Interactable>
+      ))}
+    </>
+  ),
+)
+
 interface PenSlotProps {
   index: number
-  kind: 'pen' | 'eraser'
-  color: string
-  colorName: string
-  /** ラックローカルの定位置（ペンはペン先の位置） */
-  slotOffset: [number, number, number]
+  slot: SlotDef
   /** 同期キーの名前空間（親から引き継ぐ） */
   syncId: string
   store: StrokeStore
   emitSeg: (d: SegEvent) => void
   emitEnd: (d: EndEvent) => void
-  persistFinished: () => void
-  bump: () => void
+  emitCut: (d: CutEvent) => void
+  /** 線を消して全員へ知らせる（自他問わず） */
+  removeStrokes: (sids: string[]) => void
   drawInput: MutableRefObject<DrawInput>
   anyHeldByHand: MutableRefObject<Record<Hand, boolean>>
   pushUndoSid: (sid: string) => void
   eraserMode: MutableRefObject<EraserModes>
-  eraseStroke: (sid: string) => void
   putAwayFns: MutableRefObject<((() => void) | null)[]>
+  /** ラックに掛かっているかを親へ伝える（見た目は親がまとめて描く） */
+  setOnRack: (index: number, on: boolean) => void
+}
+
+/** 球 tip・半径 r に触れ得ない線を、点を見ずに落とす */
+function mayTouch(s: InkStroke, tip: Vector3, r: number): boolean {
+  const b = s.bounds
+  return b === null || Math.hypot(tip.x - b.x, tip.y - b.y, tip.z - b.z) <= b.r + r
 }
 
 /** ラックの1本＝独立した持ち主を持つペン/消しゴム */
-const PenSlot = ({
+const PenSlot = memo(({
   index,
-  kind,
-  color,
-  colorName,
-  slotOffset,
+  slot,
   syncId,
   store,
   emitSeg,
   emitEnd,
-  persistFinished,
-  bump,
+  emitCut,
+  removeStrokes,
   drawInput,
   anyHeldByHand,
   pushUndoSid,
   eraserMode,
-  eraseStroke,
   putAwayFns,
+  setOnRack,
 }: PenSlotProps) => {
+  const { kind, color, colorName, offset: slotOffset } = slot
   const SYNC_ID = syncId
   const { localUser, getMovement, getLocalMovement, getAvatarHeight } = useUsers()
   const scene = useThree((s) => s.scene)
@@ -699,25 +687,39 @@ const PenSlot = ({
     }
   })
 
+  /** まだ送っていない点を送る */
+  const sendPending = useCallback(
+    (a: ActiveStroke) => {
+      const s = store.get(a.sid)
+      if (!s || a.count < 2 || a.sent >= a.count) return
+      emitSeg({
+        sid: a.sid,
+        color: a.color,
+        off: a.sent,
+        pts: s.pts.slice(a.sent * 3, a.count * 3),
+        hueOffset: a.hueOffset,
+      })
+      a.sent = a.count
+      a.sentAt = performance.now()
+    },
+    [store, emitSeg],
+  )
+
   const endActiveStroke = useCallback(() => {
     const a = activeRef.current
     if (!a) return
     activeRef.current = null
-    const s = store.get(a.sid)
-    if (!s || a.count < 2) {
-      store.remove(a.sid)
-      bump()
+    if (!store.get(a.sid) || a.count < 2) {
+      // 描いている途中で全消しされた等。送ってしまった分が相手に残らないよう取り消す
+      if (a.sent > 0) removeStrokes([a.sid])
+      else store.remove(a.sid)
       return
     }
-    if (a.sent < a.count) {
-      emitSeg({ sid: a.sid, color: a.color, off: a.sent, pts: s.pts.slice(a.sent * 3, a.count * 3), hueOffset: a.hueOffset })
-    }
-    emitEnd({ sid: a.sid })
-    store.markFinished(a.sid)
+    sendPending(a)
+    emitEnd({ sid: a.sid, n: a.count })
+    store.markFinished(a.sid, a.count)
     pushUndoSid(a.sid)
-    persistFinished()
-    bump()
-  }, [store, emitSeg, emitEnd, persistFinished, pushUndoSid, bump])
+  }, [store, sendPending, emitEnd, pushUndoSid, removeStrokes])
 
   /** いまの実体のワールド姿勢（ラック上 or 空中）。ラック上はアンカーの実測 */
   const restingWorldPose = useCallback(
@@ -824,68 +826,41 @@ const PenSlot = ({
 
   /** 消しゴム(オブジェクト)動作: 先端に触れている線を消す（本家準拠で線1本単位） */
   const erasePass = useCallback(() => {
-    for (const s of store.all()) {
-      let hit = false
+    const t = tip.current
+    const hits: string[] = []
+    for (const s of store.finished()) {
+      if (!mayTouch(s, t, ERASE_RADIUS)) continue
       for (let i = 0; i + 2 < s.pts.length; i += 3) {
-        const x = s.pts[i]
-        const y = s.pts[i + 1]
-        const z = s.pts[i + 2]
-        if (x === undefined || y === undefined || z === undefined) continue
-        _erasePt.set(x, y, z)
-        if (_erasePt.distanceTo(tip.current) < ERASE_RADIUS) {
-          hit = true
+        if (Math.hypot(s.pts[i] - t.x, s.pts[i + 1] - t.y, s.pts[i + 2] - t.z) < ERASE_RADIUS) {
+          hits.push(s.sid)
           break
         }
       }
-      if (hit) eraseStroke(s.sid)
     }
-  }, [store, eraseStroke])
+    removeStrokes(hits)
+  }, [store, removeStrokes])
 
   /**
    * ペン先消しゴムモードの部分消し: 球に触れた点だけ削り、線の残り部分を
-   * 連続区間ごとに新しいストロークへ分割して全員に再同期する（本家に無い独自拡張）
+   * 連続区間ごとに新しいストロークへ分割する（本家に無い独自拡張）
    */
   const partialErasePass = useCallback(() => {
-    for (const s of store.all()) {
-      const pts = s.pts
-      let touched = false
-      const runs: { pts: number[]; start: number }[] = []
-      let cur: number[] = []
-      let curStart = 0
-      for (let i = 0; i + 2 < pts.length; i += 3) {
-        const x = pts[i]
-        const y = pts[i + 1]
-        const z = pts[i + 2]
-        if (x === undefined || y === undefined || z === undefined) continue
-        _erasePt.set(x, y, z)
-        if (_erasePt.distanceTo(tip.current) < PARTIAL_ERASE_RADIUS) {
-          touched = true
-          if (cur.length >= 6) runs.push({ pts: cur, start: curStart })
-          cur = []
-        } else {
-          if (cur.length === 0) curStart = i / 3
-          cur.push(x, y, z)
-        }
+    const t = tip.current
+    for (const s of store.finished()) {
+      if (!mayTouch(s, t, PARTIAL_ERASE_RADIUS) || !store.isComplete(s.sid)) continue
+      const cuts: [number, number][] = []
+      for (let i = 0; i < s.total; i++) {
+        const o = i * 3
+        if (Math.hypot(s.pts[o] - t.x, s.pts[o + 1] - t.y, s.pts[o + 2] - t.z) >= PARTIAL_ERASE_RADIUS) continue
+        const last = cuts[cuts.length - 1]
+        if (last && last[1] === i) last[1] = i + 1
+        else cuts.push([i, i + 1])
       }
-      if (cur.length >= 6) runs.push({ pts: cur, start: curStart })
-      if (!touched) continue
-      // 元の線を消し、残り区間を新しい線として配り直す。
-      // 虹の色相位相は元ストロークのhueOffset+区間開始位置を引き継ぎ、分割後も続きの色から始まる
-      const baseHue = s.hueOffset ?? 0
-      eraseStroke(s.sid)
-      for (const run of runs) {
-        seqRef.current += 1
-        const sid = `${myIdRef.current}:${index}:${Date.now().toString(36)}:${seqRef.current}`
-        const hueOffset = baseHue + run.start
-        store.applySegment(sid, s.color, 0, run.pts, hueOffset)
-        store.markFinished(sid)
-        emitSeg({ sid, color: s.color, off: 0, pts: run.pts, hueOffset })
-        emitEnd({ sid })
-      }
-      persistFinished()
-      bump()
+      if (cuts.length === 0) continue
+      store.cut(s.sid, cuts)
+      emitCut({ sid: s.sid, cuts })
     }
-  }, [store, eraseStroke, emitSeg, emitEnd, persistFinished, bump, index])
+  }, [store, emitCut])
 
   // ---- 毎フレーム: 先端計算・点打ち/消しゴム・表示姿勢 ----
   useFrame(({ camera, clock }) => {
@@ -997,6 +972,7 @@ const PenSlot = ({
           color,
           count: 0,
           sent: 0,
+          sentAt: performance.now(),
           hueOffset: nextHueOffset.current,
         }
         activeRef.current = a
@@ -1015,6 +991,7 @@ const PenSlot = ({
         endActiveStroke()
         return
       }
+      if (performance.now() - a.sentAt >= SEG_INTERVAL_MS) sendPending(a)
       if (tip.current.distanceTo(lastPt.current) < MIN_SEGMENT) return
       lastPt.current.copy(tip.current)
       store.applySegment(a.sid, a.color, a.count, [
@@ -1024,14 +1001,6 @@ const PenSlot = ({
       ])
       a.count += 1
       nextHueOffset.current += 1
-      if (a.count - a.sent >= SEG_BATCH_POINTS) {
-        const s = store.get(a.sid)
-        if (s) {
-          emitSeg({ sid: a.sid, color: a.color, off: a.sent, pts: s.pts.slice(a.sent * 3, a.count * 3), hueOffset: a.hueOffset })
-          a.sent = a.count
-        }
-      }
-      bump()
     } else {
       pressAnchorValid.current = false
       if (activeRef.current) endActiveStroke()
@@ -1040,6 +1009,7 @@ const PenSlot = ({
 
   const inAir = pose !== null
   const onRack = holder === null && !inAir
+  useEffect(() => setOnRack(index, onRack), [index, onRack, setOnRack])
   const noun = kind === 'pen' ? `${colorName}のペン` : colorName
   const rackText =
     holder === null
@@ -1075,20 +1045,9 @@ const PenSlot = ({
         interactionText={rackText}
         enabled={holder === null || iAmHolder}
       >
-        {/* ラック上の実体（誰も持っておらず空中にも無いときだけ見える） */}
-        {kind === 'pen' ? (
-          <group rotation={[-Math.PI / 2, 0, 0]} visible={onRack}>
-            <PencilMesh color={color} />
-          </group>
-        ) : (
-          <group visible={onRack}>
-            <EraserMesh color={color} />
-          </group>
-        )}
-        {/* 不可視の当たり（raycast可・描画なし。持ち帰り操作の受け皿でもある） */}
-        <mesh position={[0, kind === 'pen' ? 0.17 : 0, 0]}>
+        {/* 不可視の当たり（見た目は RackModel がまとめて描く。持ち帰り操作の受け皿でもある） */}
+        <mesh position={[0, kind === 'pen' ? 0.17 : 0, 0]} material={hitMaterial}>
           <cylinderGeometry args={[0.06, 0.06, kind === 'pen' ? 0.36 : 0.12, 8]} />
-          <meshBasicMaterial transparent opacity={0} depthWrite={false} />
         </mesh>
       </Interactable>
 
@@ -1105,123 +1064,30 @@ const PenSlot = ({
               onInteract={() => grab.grabViaClick()}
               interactionText={`${noun}を持つ`}
             >
-              {kind === 'pen' ? <PencilMesh color={color} /> : <EraserMesh color={color} />}
-              <mesh position={[0, 0, kind === 'pen' ? 0.17 : 0]}>
+              <mesh geometry={toolGeometry(kind, color)} material={rackMaterial} />
+              <mesh position={[0, 0, kind === 'pen' ? 0.17 : 0]} material={hitMaterial}>
                 <sphereGeometry args={[0.08, 8, 8]} />
-                <meshBasicMaterial transparent opacity={0} depthWrite={false} />
               </mesh>
             </Interactable>
           </group>,
           scene,
         )}
 
-      {/* 手元の実体はワールド座標なのでシーン直下に描く */}
-      {createPortal(
-        <group ref={heldRef} visible={false} name={`${SYNC_ID}-held-${index}`}>
-          {kind === 'pen' ? <PencilMesh color={color} /> : <EraserMesh color={color} />}
-          {/* 消しゴムモード時にペン先が球になる（QvPen準拠の表示） */}
-          {kind === 'pen' && (
-            <mesh ref={eraserTipRef} visible={false} position={[0, 0, 0.005]}>
-              <sphereGeometry args={[0.02, 12, 12]} />
-              <meshStandardMaterial color="#f0f0f0" emissive="#f0f0f0" emissiveIntensity={0.6} />
-            </mesh>
-          )}
-        </group>,
-        scene,
-      )}
+      {/* 手元の実体はワールド座標なのでシーン直下に描く（だれかが持っている間だけ置く） */}
+      {holder !== null &&
+        createPortal(
+          <group ref={heldRef} visible={false} name={`${SYNC_ID}-held-${index}`}>
+            <mesh geometry={toolGeometry(kind, color)} material={rackMaterial} />
+            {/* 消しゴムモード時にペン先が球になる（QvPen準拠の表示） */}
+            {kind === 'pen' && (
+              <mesh ref={eraserTipRef} visible={false} position={[0, 0, 0.005]}>
+                <sphereGeometry args={[0.02, 12, 12]} />
+                <meshStandardMaterial color="#f0f0f0" emissive="#f0f0f0" emissiveIntensity={0.6} />
+              </mesh>
+            )}
+          </group>,
+          scene,
+        )}
     </group>
   )
-}
-
-/** 虹ペンの軸の縞 */
-const RAINBOW_STRIPES = ['#e53935', '#fb8c00', '#fdd835', '#43a047', '#1e88e5', '#8e24aa']
-
-/**
- * 鉛筆の造形（QvPenの見た目準拠）。原点がペン先、+Z方向へ軸が伸びる。
- * ラック表示時は rotation.x=-90° で吊るす（ペン先下向き）
- */
-const PencilMesh = ({ color }: { color: string }) => {
-  const lead = color === RAINBOW ? '#ffffff' : color
-  return (
-    <group>
-      {/* 芯（発光） */}
-      <mesh position={[0, 0, 0.007]} rotation={[-Math.PI / 2, 0, 0]}>
-        <coneGeometry args={[0.0045, 0.015, 8]} />
-        <meshStandardMaterial color={lead} emissive={lead} emissiveIntensity={1.8} />
-      </mesh>
-      {/* 木の削り部（六角錐） */}
-      <mesh position={[0, 0, 0.031]} rotation={[-Math.PI / 2, 0, 0]}>
-        <coneGeometry args={[0.013, 0.034, 6]} />
-        <meshStandardMaterial color="#d8bb90" roughness={0.85} />
-      </mesh>
-      {/* 六角軸 */}
-      {color === RAINBOW ? (
-        RAINBOW_STRIPES.map((c, i) => (
-          <mesh key={c} position={[0, 0, 0.048 + 0.048 * i + 0.024]} rotation={[Math.PI / 2, 0, 0]}>
-            <cylinderGeometry args={[0.012, 0.012, 0.048, 6]} />
-            <meshStandardMaterial color={c} roughness={0.6} />
-          </mesh>
-        ))
-      ) : (
-        <mesh position={[0, 0, 0.192]} rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[0.012, 0.012, 0.288, 6]} />
-          <meshStandardMaterial color={color} roughness={0.6} />
-        </mesh>
-      )}
-    </group>
-  )
-}
-
-/** 消しゴムの造形（六角の塊・原点中心） */
-const EraserMesh = ({ color }: { color: string }) => (
-  <mesh rotation={[Math.PI / 2, 0, 0]}>
-    <cylinderGeometry args={[0.05, 0.05, 0.07, 6]} />
-    <meshStandardMaterial color={color} roughness={0.5} metalness={0.1} />
-  </mesh>
-)
-
-/** ラベル常時表示のボタン（VRはホバー文言が見えないため） */
-const LabeledButton = ({
-  id,
-  position,
-  size = [0.12, 0.08, 0.03],
-  color,
-  label,
-  labelColor = '#ffffff',
-  fontSize = 0.022,
-  interactionText,
-  onInteract,
-  children,
-}: {
-  id: string
-  position: [number, number, number]
-  size?: [number, number, number]
-  color: string
-  label: string
-  labelColor?: string
-  fontSize?: number
-  interactionText: string
-  onInteract: () => void
-  children?: ReactNode
-}) => (
-  <Interactable id={id} onInteract={onInteract} interactionText={interactionText}>
-    <group position={position}>
-      <mesh castShadow>
-        <boxGeometry args={size} />
-        <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.35} />
-      </mesh>
-      <Text
-        position={[0, 0, size[2] / 2 + 0.002]}
-        fontSize={fontSize}
-        color={labelColor}
-        anchorX="center"
-        anchorY="middle"
-        outlineWidth={fontSize * 0.08}
-        outlineColor="#00000088"
-      >
-        {label}
-      </Text>
-      {children}
-    </group>
-  </Interactable>
-)
+})
