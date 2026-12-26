@@ -1,12 +1,15 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MutableRefObject } from 'react'
 import { createPortal, useFrame, useThree } from '@react-three/fiber'
-import { Euler, Group, Matrix4, Mesh, Quaternion, Vector3 } from 'three'
+import { Euler, Group, Matrix4, Mesh, Quaternion, Raycaster, Vector2, Vector3 } from 'three'
+import type { Camera, Object3D } from 'three'
 import {
   Interactable,
+  LAYERS,
   useInstanceEvent,
   useInstanceState,
   useUsers,
+  useXRift,
 } from '@xrift/world-components'
 import { XRGrabProvider, useGrabbable } from 'xrift-grab'
 import type { Hand } from 'xrift-grab'
@@ -193,7 +196,15 @@ interface PenPose {
 }
 
 /** ラック全体で共有する描画入力の状態（手ごと。子スロットは持ち手の分だけ読む） */
-type DrawInput = Record<Hand, { down: boolean; seq: number }>
+type DrawInput = Record<
+  Hand,
+  {
+    down: boolean
+    seq: number
+    /** この押下で描いた・消した（＝離したときのクリックを、何かを押す操作として扱わない） */
+    used: boolean
+  }
+>
 
 /** 消しゴムモードは手ごとに独立（両手持ち時に片方だけ消しゴムにできる） */
 type EraserModes = Record<Hand, boolean>
@@ -394,8 +405,8 @@ export const DcPen = ({ position = [0, 0, 0], rotationY = 0, syncId = 'dcpen', d
   // ---- 入力（手ごとに1系統。どのスロットが反応するかは各スロットが判断） ----
   // 注意: キーボードは使えない（プレイヤー移動系がwindowのkeydown/keyupを独占）
   const drawInput = useRef<DrawInput>({
-    left: { down: false, seq: 0 },
-    right: { down: false, seq: 0 },
+    left: { down: false, seq: 0, used: false },
+    right: { down: false, seq: 0, used: false },
   })
   /** QvPen準拠: 持ち手トリガーのダブルクリック(0.2s)で消しゴムモード切替（手ごと） */
   const eraserMode = useRef<EraserModes>({ left: false, right: false })
@@ -404,6 +415,40 @@ export const DcPen = ({ position = [0, 0, 0], rotationY = 0, syncId = 'dcpen', d
   const anyHeldByHand = useRef<Record<Hand, boolean>>({ left: false, right: false })
   /** 「ぜんぶ片づける」用のputAwayだけを集めた軽量レジストリ（グリップ掴み自体はxrift-grab側が持つ） */
   const putAwayFns = useRef<((() => void) | null)[]>(new Array(SLOT_COUNT).fill(null))
+
+  const camera = useThree((s) => s.camera)
+  const { interactableObjects } = useXRift()
+
+  // ---- 描き終わりのクリックを、照準の先の物に渡さない ----
+  // 本体は window の click で「照準の先にある物」を押す。描いて離したときにもブラウザは click を出すので、
+  // 放っておくと、たまたま照準にいた人のプロフィールが開いたり、ワールドのボタンが押されたりする。
+  // document で止めるのは、画面のUIと撮影（document 以下で受けている）を巻き込まないため
+  useEffect(() => {
+    let pressedOn: string | null = null
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return
+      pressedOn = anyHeldByHand.current.right ? aimedInteractable(camera, interactableObjects) : null
+    }
+    const onClick = (e: MouseEvent) => {
+      const input = drawInput.current.right
+      if (!input.used) return
+      input.used = false
+      // 自分のラックは、押した所と離した所が同じなら手ぶれしたクリックとみなして通す（ペンを戻せなくなるため）
+      if (
+        pressedOn?.startsWith(`${SYNC_ID}-`) &&
+        pressedOn === aimedInteractable(camera, interactableObjects)
+      ) {
+        return
+      }
+      e.stopPropagation()
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('click', onClick)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('click', onClick)
+    }
+  }, [camera, interactableObjects, SYNC_ID])
 
   useEffect(() => {
     const press = (hand: Hand) => {
@@ -414,6 +459,7 @@ export const DcPen = ({ position = [0, 0, 0], rotationY = 0, syncId = 'dcpen', d
       lastPressAt.current[hand] = now
       drawInput.current[hand].down = true
       drawInput.current[hand].seq += 1
+      drawInput.current[hand].used = false
     }
     const release = (hand: Hand) => {
       drawInput.current[hand].down = false
@@ -625,6 +671,21 @@ function mayTouch(s: InkStroke, tip: Vector3, r: number): boolean {
   return b === null || Math.hypot(tip.x - b.x, tip.y - b.y, tip.z - b.z) <= b.r + r
 }
 
+const _aim = new Raycaster()
+const _center = new Vector2(0, 0)
+
+/** 画面中央の先にある、いちばん手前の押せる物のid（本体のクリック判定と同じ選び方） */
+function aimedInteractable(camera: Camera, objects: Set<Object3D>): string | null {
+  _aim.layers.set(LAYERS.INTERACTABLE)
+  _aim.setFromCamera(_center, camera)
+  for (const hit of _aim.intersectObjects(Array.from(objects), true)) {
+    for (let o: Object3D | null = hit.object; o; o = o.parent) {
+      if (o.userData.id && o.userData.onInteract) return String(o.userData.id)
+    }
+  }
+  return null
+}
+
 /** ラックの1本＝独立した持ち主を持つペン/消しゴム */
 const PenSlot = memo(({
   index,
@@ -824,7 +885,7 @@ const PenSlot = memo(({
     }
   }, [index, putAway, putAwayFns])
 
-  /** 消しゴム(オブジェクト)動作: 先端に触れている線を消す（本家準拠で線1本単位） */
+  /** 消しゴム(オブジェクト)動作: 先端に触れている線を消す（本家準拠で線1本単位）。消したらtrue */
   const erasePass = useCallback(() => {
     const t = tip.current
     const hits: string[] = []
@@ -838,14 +899,16 @@ const PenSlot = memo(({
       }
     }
     removeStrokes(hits)
+    return hits.length > 0
   }, [store, removeStrokes])
 
   /**
    * ペン先消しゴムモードの部分消し: 球に触れた点だけ削り、線の残り部分を
-   * 連続区間ごとに新しいストロークへ分割する（本家に無い独自拡張）
+   * 連続区間ごとに新しいストロークへ分割する（本家に無い独自拡張）。削ったらtrue
    */
   const partialErasePass = useCallback(() => {
     const t = tip.current
+    let erased = false
     for (const s of store.finished()) {
       if (!mayTouch(s, t, PARTIAL_ERASE_RADIUS) || !store.isComplete(s.sid)) continue
       const cuts: [number, number][] = []
@@ -859,7 +922,9 @@ const PenSlot = memo(({
       if (cuts.length === 0) continue
       store.cut(s.sid, cuts)
       emitCut({ sid: s.sid, cuts })
+      erased = true
     }
+    return erased
   }, [store, emitCut])
 
   // ---- 毎フレーム: 先端計算・点打ち/消しゴム・表示姿勢 ----
@@ -943,16 +1008,23 @@ const PenSlot = memo(({
     if (h.id !== myIdRef.current || !hasPose) return
     const input = drawInput.current[h.hand]
     const pressing = input.down && input.seq !== pressAtTake.current
+    // 押した所から一定距離動いたら「描く・消す」。動かなければただのクリック
+    let moved = false
+    if (!pressing) {
+      pressAnchorValid.current = false
+    } else if (!pressAnchorValid.current) {
+      pressAnchor.current.copy(tip.current)
+      pressAnchorValid.current = true
+    } else {
+      moved = tip.current.distanceTo(pressAnchor.current) >= MIN_SEGMENT * 1.5
+      if (moved) input.used = true
+    }
 
     if (kind === 'eraser' || inEraserMode) {
       // トリガーを押しながら線に触れると消える。
       // 消しゴム=線1本単位（本家準拠）/ ペン先消しゴム=部分消し（独自拡張）
       if (activeRef.current) endActiveStroke()
-      pressAnchorValid.current = false
-      if (pressing) {
-        if (kind === 'eraser') erasePass()
-        else partialErasePass()
-      }
+      if (pressing && (kind === 'eraser' ? erasePass() : partialErasePass())) input.used = true
       return
     }
 
@@ -960,12 +1032,7 @@ const PenSlot = memo(({
       let a = activeRef.current
       if (!a) {
         // 遅延開始: 押下中に一定距離動いてからストロークを起こす（クリック操作との両立）
-        if (!pressAnchorValid.current) {
-          pressAnchor.current.copy(tip.current)
-          pressAnchorValid.current = true
-          return
-        }
-        if (tip.current.distanceTo(pressAnchor.current) < MIN_SEGMENT * 1.5) return
+        if (!moved) return
         seqRef.current += 1
         a = {
           sid: `${myIdRef.current}:${index}:${Date.now().toString(36)}:${seqRef.current}`,
@@ -1001,9 +1068,8 @@ const PenSlot = memo(({
       ])
       a.count += 1
       nextHueOffset.current += 1
-    } else {
-      pressAnchorValid.current = false
-      if (activeRef.current) endActiveStroke()
+    } else if (activeRef.current) {
+      endActiveStroke()
     }
   })
 

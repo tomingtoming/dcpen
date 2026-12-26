@@ -3,12 +3,16 @@
  * 本番ホストの配信規則（イベントは {payload, senderId, timestamp} に包む・送った本人には返さない）を
  * 真似た擬似サーバーと、描き続けるボットをWorkerで動かす。
  *   DCPEN_HTTP=1 npm run dev → /bench.html?n=10&prefill=20000
+ * 本番ホストのクリック判定（照準の先の物を window の click で押す）と、押すとプロフィールが開く人も1人置く。
+ * 押した物のidは window.__pressed に積む。
  * n=人数 / prefill=最初から描かれている点数 / bare=ラック無し / xr=VRエミュレータ。計測値は window.__stats
  */
-import { Profiler, useEffect, useMemo, useState } from 'react'
+import { Profiler, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Canvas, useThree } from '@react-three/fiber'
-import { XRiftProvider, ItemProvider } from '@xrift/world-components'
+import { Canvas, useFrame, useThree } from '@react-three/fiber'
+import { Raycaster, Vector2 } from 'three'
+import type { Object3D } from 'three'
+import { Interactable, ItemProvider, LAYERS, XRiftProvider, useXRift } from '@xrift/world-components'
 import { Item } from '../src/Item'
 
 const q = new URLSearchParams(location.search)
@@ -98,6 +102,49 @@ const Probe = () => {
   }, [gl, scene, camera])
   return null
 }
+/** 本番ホストの照準とクリック（7フレームごとに照準の先を調べ、window の click で onInteract を呼ぶ） */
+const pressed: string[] = []
+w.__pressed = pressed
+const Clicker = () => {
+  const { interactableObjects } = useXRift()
+  const target = useRef<any>(null)
+  const frame = useRef(0)
+  const ray = useMemo(() => new Raycaster(), [])
+  useFrame(({ camera }) => {
+    if (frame.current++ % 7) return
+    ray.layers.set(LAYERS.INTERACTABLE)
+    ray.setFromCamera(new Vector2(0, 0), camera)
+    ray.far = 3.5
+    target.current = null
+    for (const hit of ray.intersectObjects(Array.from(interactableObjects), true)) {
+      let o: Object3D | null = hit.object
+      while (o && !(o.userData.id && o.userData.onInteract)) o = o.parent
+      if (o) {
+        target.current = o.userData
+        break
+      }
+    }
+    w.__aimed = target.current?.id ?? null
+  })
+  useEffect(() => {
+    const f = () => {
+      const t = target.current
+      if (!t || t.enabled === false) return
+      pressed.push(t.id)
+      t.onInteract(t.id)
+    }
+    window.addEventListener('click', f)
+    return () => window.removeEventListener('click', f)
+  }, [])
+  return (
+    <Interactable id="remote-player-bot" onInteract={() => {}} interactionText="プロフィールを見る">
+      <mesh position={[2.2, 0.75, 1.2]}>
+        <boxGeometry args={[0.5, 1.5, 0.3]} />
+        <meshStandardMaterial color="#c58" />
+      </mesh>
+    </Interactable>
+  )
+}
 const Host = () => {
   const [u, setU] = useState(states)
   useEffect(() => {
@@ -119,6 +166,7 @@ const Host = () => {
   return (
     <XRiftProvider baseUrl="/" instanceStateImplementation={impl} instanceEventImplementation={eventImpl as any} usersImplementation={users}>
       {kids}
+      <Clicker />
     </XRiftProvider>
   )
 }
